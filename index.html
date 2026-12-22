@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Black Hole — Relativistic Ray Tracer</title>
+<title>Compact Objects — Relativistic Ray Tracer</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
@@ -16,9 +16,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="info">
-  drag: look &nbsp;·&nbsp; WASD: move &nbsp;·&nbsp; Q/E: down/up &nbsp;·&nbsp; scroll: zoom &nbsp;·&nbsp; shift: fast &nbsp;·&nbsp; R: reset
-</div>
+<div id="info"></div>
 <script>
 'use strict';
 
@@ -32,12 +30,22 @@
 //
 // which is equivalent to the Binet equation d²u/dφ² + u = (3/2) rs u²
 // with u = 1/r. Each pixel is an independent ray, integrated with RK4 and
-// an adaptive step (dt ∝ r). Rays that cross the equatorial plane inside
-// the accretion-disk annulus pick up emission with relativistic Doppler
-// beaming and gravitational redshift; rays crossing the horizon are
-// captured; escaping rays sample a procedural starfield. Because every
-// ray is integrated from the current camera position, lensing is always
-// correct for the current viewpoint.
+// an adaptive step (dt ∝ r). Because every ray is integrated from the
+// current camera position, lensing is always correct for the viewpoint.
+//
+// Scenario 0 — black hole: rays crossing the horizon at r = rs are
+// captured (the shadow), and rays crossing the equatorial plane inside the
+// accretion-disk annulus pick up emission with relativistic Doppler
+// beaming and gravitational redshift.
+//
+// Scenario 1 — neutron star: a solid surface at r = R_NS ≈ 2.4 rs stops
+// rays. Since R_NS > 1.5 rs (the photon sphere), grazing rays bend around
+// the star and strike its surface, so the star appears larger than its
+// geometric radius (apparent impact parameter R_NS/√(1 − rs/R_NS)) with
+// the far side wrapped into view. The surface carries two hot polar caps
+// that co-rotate with the magnetic axis, and volumetric radiation jets
+// along ±the magnetic axis produce the pulsar lighthouse effect. The spin
+// phase is supplied by the CPU so the period can be changed at runtime.
 // ---------------------------------------------------------------------------
 
 const VERT = `
@@ -57,6 +65,9 @@ uniform float u_zoom;
 uniform float u_rs;
 uniform float u_rIn;
 uniform float u_rOut;
+uniform float u_scenario;
+uniform float u_nsRadius;
+uniform float u_spinPhase;
 
 float hash13(vec3 p3) {
   p3 = fract(p3 * 0.1031);
@@ -139,6 +150,10 @@ vec2 rot2(float a, vec2 p) {
   return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
+// ---------------------------------------------------------------------------
+// Black hole accretion disk
+// ---------------------------------------------------------------------------
+
 // Turbulence co-rotating with the Keplerian disk. Two phases crossfade so
 // differential rotation cannot wind the pattern up indefinitely.
 float diskNoise(vec2 xz, float r) {
@@ -180,6 +195,46 @@ vec3 diskEmission(vec3 hit, vec3 rayDir, out float alpha) {
   return col * I;
 }
 
+// ---------------------------------------------------------------------------
+// Neutron star: magnetic axis, surface, and pulsar beams
+// ---------------------------------------------------------------------------
+
+// Magnetic axis tilted 25° from the spin axis (+y), rotating with the
+// CPU-supplied spin phase. Hot spots and beams share this axis.
+vec3 magnetAxis() {
+  float tilt = 0.436332;
+  vec3 m0 = vec3(sin(tilt), cos(tilt), 0.0);
+  float c = cos(u_spinPhase), s = sin(u_spinPhase);
+  return vec3(c * m0.x + s * m0.z, m0.y, -s * m0.x + c * m0.z);
+}
+
+vec3 nsSurface(vec3 hit, vec3 rayDir, vec3 m) {
+  vec3 n = normalize(hit);
+  // Gravitational redshift of the static surface.
+  float grav = sqrt(max(1.0 - u_rs / u_nsRadius, 0.0));
+  float mu = dot(n, m);
+  float cap = pow(max(mu, 0.0), 24.0) + pow(max(-mu, 0.0), 24.0);
+  float T = (4000.0 + 9000.0 * cap) * grav;
+  vec3 col = blackbody(T);
+  // Mild limb darkening for a spherical appearance.
+  float cosLim = clamp(dot(n, -normalize(rayDir)), 0.0, 1.0);
+  float I = (0.35 + 3.0 * cap) * (0.55 + 0.45 * cosLim);
+  return col * I;
+}
+
+// Volumetric emission of the two oppositely directed pulsar jets, sampled
+// along each ray inside the integration loop so lensing applies to them.
+float jetEmission(vec3 p, vec3 m) {
+  float along = dot(p, m);
+  float dPerp = length(cross(p, m));
+  float w = 0.12 + 0.06 * abs(along);
+  return exp(-dPerp * dPerp / (w * w));
+}
+
+// ---------------------------------------------------------------------------
+// Geodesic integration
+// ---------------------------------------------------------------------------
+
 vec3 accel(vec3 p, float kh) {
   float r2 = dot(p, p);
   float r5 = r2 * r2 * sqrt(r2) + 1e-9;
@@ -194,19 +249,20 @@ void main() {
   float rs = u_rs;
   float h = length(cross(pos, vel));
   float kh = 1.5 * rs * h * h;
+  vec3 mAxis = magnetAxis();
 
   vec3 col = vec3(0.0);
   float trans = 1.0;
   bool escaped = false;
   float escapeR = max(40.0, 2.5 * length(u_camPos));
 
-  for (int i = 0; i < 400; i++) {
+  for (int i = 0; i < 500; i++) {
     float r = length(pos);
     if (r < rs) break;
     if (r > escapeR && dot(pos, vel) > 0.0) { escaped = true; break; }
     if (trans < 0.01) break;
 
-    float dt = clamp(0.08 * r, 0.02, 1.5);
+    float dt = clamp(0.05 * r, 0.015, 1.5);
 
     vec3 a1 = accel(pos, kh);
     vec3 p2 = pos + 0.5 * dt * vel;
@@ -221,8 +277,27 @@ void main() {
 
     vec3 newPos = pos + dt * (vel + 2.0 * v2 + 2.0 * v3 + v4) / 6.0;
     vec3 newVel = vel + dt * (a1 + 2.0 * a2 + 2.0 * a3 + a4) / 6.0;
+    float rNew = length(newPos);
 
-    if (pos.y * newPos.y < 0.0) {
+    if (u_scenario < 0.5) {
+      if (rNew < rs) break; // captured by the event horizon
+    } else if (rNew < u_nsRadius) {
+      // Solid surface: interpolate the crossing for an accurate hit point.
+      float t = clamp((r - u_nsRadius) / max(r - rNew, 1e-6), 0.0, 1.0);
+      vec3 hit = mix(pos, newPos, t);
+      col += trans * nsSurface(hit, mix(vel, newVel, t), mAxis);
+      trans = 0.0;
+      break;
+    }
+
+    if (u_scenario > 0.5) {
+      vec3 mid = 0.5 * (pos + newPos);
+      if (length(mid) > u_nsRadius) {
+        col += trans * vec3(0.45, 0.65, 1.0) * jetEmission(mid, mAxis) * dt * 0.8;
+      }
+    }
+
+    if (u_scenario < 0.5 && pos.y * newPos.y < 0.0) {
       float t = pos.y / (pos.y - newPos.y);
       vec3 hit = mix(pos, newPos, t);
       float rr = length(hit.xz);
@@ -238,7 +313,9 @@ void main() {
     vel = newVel;
   }
 
-  if (escaped) col += trans * starfield(normalize(vel));
+  if (escaped) {
+    col += trans * starfield(normalize(vel));
+  }
 
   col = 1.0 - exp(-col * 1.2);
   col = pow(col, vec3(1.0 / 2.2));
@@ -288,16 +365,51 @@ gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
 const U = {};
 ['u_resolution', 'u_time', 'u_camPos', 'u_yaw', 'u_pitch', 'u_zoom',
- 'u_rs', 'u_rIn', 'u_rOut'].forEach(name => {
-  U[name] = gl.getUniformLocation(prog, name);
-});
+ 'u_rs', 'u_rIn', 'u_rOut', 'u_scenario', 'u_nsRadius', 'u_spinPhase']
+  .forEach(name => {
+    U[name] = gl.getUniformLocation(prog, name);
+  });
 
 // Simulation units: Schwarzschild radius rs = 1, c = 1, GM = rs / 2.
 const RS = 1.0;
-const R_IN = 3.0;   // ISCO for a non-rotating (Schwarzschild) black hole
+const R_IN = 3.0;      // ISCO for a non-rotating (Schwarzschild) black hole
 const R_OUT = 12.0;
-const HOME = { pos: [0, 7.0, 20.0], yaw: 0.0, pitch: -0.337, zoom: 0.7 };
-const cam = { pos: HOME.pos.slice(), yaw: HOME.yaw, pitch: HOME.pitch, zoom: HOME.zoom };
+const NS_RADIUS = 2.4; // ~10 km surface for a 1.4 solar-mass neutron star
+
+const HOMES = {
+  bh: { pos: [0, 7.0, 20.0], yaw: 0.0, pitch: -0.337, zoom: 0.7 },
+  ns: { pos: [0, 6.0, 16.0], yaw: 0.0, pitch: -0.359, zoom: 0.85 },
+};
+
+let scenario = 0; // 0 = black hole, 1 = neutron star
+let pulsarPeriod = 2.0; // seconds per rotation; adjustable with [ and ]
+let spinPhase = 0;
+
+const cam = {
+  pos: HOMES.bh.pos.slice(),
+  yaw: HOMES.bh.yaw,
+  pitch: HOMES.bh.pitch,
+  zoom: HOMES.bh.zoom,
+};
+
+function updateInfo() {
+  const name = scenario === 0 ? 'black hole' : 'neutron star';
+  document.getElementById('info').innerHTML =
+    '[1] black hole &nbsp; [2] neutron star &nbsp;—&nbsp; current: ' + name + '<br>' +
+    'pulsar period: ' + pulsarPeriod.toFixed(2) + ' s &nbsp;([ slower &nbsp; ] faster)<br>' +
+    'drag: look (inverted) &nbsp;·&nbsp; WASD: move &nbsp;·&nbsp; Q/E: down/up &nbsp;·&nbsp; ' +
+    'scroll: zoom &nbsp;·&nbsp; shift: fast &nbsp;·&nbsp; R: reset';
+}
+
+function setScenario(s) {
+  scenario = s;
+  const home = s === 0 ? HOMES.bh : HOMES.ns;
+  cam.pos = home.pos.slice();
+  cam.yaw = home.yaw;
+  cam.pitch = home.pitch;
+  cam.zoom = home.zoom;
+  updateInfo();
+}
 
 function resize() {
   const scale = Math.min(1, 1600 / window.innerWidth);
@@ -307,9 +419,11 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 resize();
+updateInfo();
 
 // ---------------------------------------------------------------------------
-// Controls: drag to look (full 360°), WASD + Q/E to fly, scroll to zoom.
+// Controls: inverted drag to look (full 360°), WASD + Q/E to fly, scroll to
+// zoom, 1/2 to switch scenarios, [ ] to change the pulsar spin period.
 // ---------------------------------------------------------------------------
 
 let dragging = false, lastX = 0, lastY = 0;
@@ -322,8 +436,8 @@ canvas.addEventListener('pointerdown', e => {
 canvas.addEventListener('pointerup', () => { dragging = false; });
 canvas.addEventListener('pointermove', e => {
   if (!dragging) return;
-  cam.yaw += (e.clientX - lastX) * 0.005;
-  cam.pitch += (e.clientY - lastY) * 0.005;
+  cam.yaw -= (e.clientX - lastX) * 0.005;
+  cam.pitch -= (e.clientY - lastY) * 0.005;
   cam.pitch = Math.max(-1.53, Math.min(1.53, cam.pitch));
   lastX = e.clientX;
   lastY = e.clientY;
@@ -336,12 +450,17 @@ canvas.addEventListener('wheel', e => {
 const keys = Object.create(null);
 window.addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (e.code === 'KeyR') {
-    cam.pos = HOME.pos.slice();
-    cam.yaw = HOME.yaw;
-    cam.pitch = HOME.pitch;
-    cam.zoom = HOME.zoom;
+  if (e.code === 'Digit1' || e.code === 'Numpad1') setScenario(0);
+  if (e.code === 'Digit2' || e.code === 'Numpad2') setScenario(1);
+  if (e.code === 'BracketLeft') {
+    pulsarPeriod = Math.min(30, pulsarPeriod * 1.15);
+    updateInfo();
   }
+  if (e.code === 'BracketRight') {
+    pulsarPeriod = Math.max(0.1, pulsarPeriod / 1.15);
+    updateInfo();
+  }
+  if (e.code === 'KeyR') setScenario(scenario);
   if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'].includes(e.code)) e.preventDefault();
 });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
@@ -382,6 +501,7 @@ function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   moveCamera(dt);
+  if (scenario === 1) spinPhase += 2 * Math.PI * dt / pulsarPeriod;
 
   gl.uniform2f(U.u_resolution, canvas.width, canvas.height);
   gl.uniform1f(U.u_time, now * 0.001);
@@ -392,6 +512,9 @@ function frame(now) {
   gl.uniform1f(U.u_rs, RS);
   gl.uniform1f(U.u_rIn, R_IN);
   gl.uniform1f(U.u_rOut, R_OUT);
+  gl.uniform1f(U.u_scenario, scenario);
+  gl.uniform1f(U.u_nsRadius, NS_RADIUS);
+  gl.uniform1f(U.u_spinPhase, spinPhase);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
   requestAnimationFrame(frame);
 }
